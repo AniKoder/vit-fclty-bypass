@@ -20,7 +20,7 @@ HOT_INTERVAL = 2     # scheduled mode, seconds between checks around the opening
 HOT_LEAD = 10        # start checking this many seconds before the target time
 RELOGIN_LEAD = 90    # log in fresh this many seconds before the target time
 WINDOW = 300         # keep checking this long after the target time
-MAX_FAILS = 5        # stop retrying a facility after this many rejected attempts
+MAX_FAILS = 20       # stop retrying a facility after this many rejected attempts
 
 REG_RE = r'registerNow\(\s*(?:&quot;|")(\d+)(?:&quot;|")\s*,\s*(?:&quot;|")(\d+)(?:&quot;|")\s*\)'
 CSRF_RE = r'var\s+csrfValue\s*=\s*["\']([^"\']+)'
@@ -209,8 +209,8 @@ def summary(known):
     for p in PRIORITY_FACILITIES:
         print(f"  {'REGISTERED' if p in known else '-'}  {p}")
 
-def run_poll(vt, known, fails):
-    print(f"\n[*] Checking every {POLL_INTERVAL}s (Ctrl+C to stop)...")
+def run_loop(vt, known, fails, interval):
+    print(f"\n[*] Checking every {interval}s until done (Ctrl+C to stop)...")
     while not all_done(known, fails):
         now = datetime.now().strftime("%H:%M:%S")
         try:
@@ -218,7 +218,7 @@ def run_poll(vt, known, fails):
                 print(f"  [{now}] none of the priority gyms open yet", end="\r", flush=True)
         except Exception as e:
             print(f"\n  [{now}] error: {e}; retrying")
-        time.sleep(POLL_INTERVAL)
+        time.sleep(interval)
 
 def run_scheduled(vt, known, fails):
     target_str = input("Enter time (HH:MM, 24h): ").strip()
@@ -274,16 +274,12 @@ if __name__ == "__main__":
 
     print(f"\n[1] Poll every {POLL_INTERVAL}s until all priority gyms are registered")
     print(f"[2] Set opening time (24h, e.g. 10:00): fresh login {RELOGIN_LEAD}s before, checks every {HOT_INTERVAL}s")
-    print("[3] Register now")
+    print(f"[3] Register now, retrying every {HOT_INTERVAL}s until all priority gyms are registered")
     choice = input("Select: ").strip()
     try:
-        if choice == "1": run_poll(vt, known, fails)
+        if choice == "1": run_loop(vt, known, fails, POLL_INTERVAL)
         elif choice == "2": run_scheduled(vt, known, fails)
-        else:
-            try:
-                if not cycle(vt, known, fails): print("\nNone of the priority gyms are open right now.")
-            except Exception as e:
-                print(f"\n[-] {e}")
+        else: run_loop(vt, known, fails, HOT_INTERVAL)
     except KeyboardInterrupt:
         print("\nStopped.")
     summary(known)
