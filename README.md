@@ -17,9 +17,10 @@ caffeinate -i ./.venv/bin/python main.py
 
 1. Enter your VTOP username and password. They are saved locally for next time.
 2. Pick a mode:
-   - `1` checks every 5s until it gets the gyms.
-   - `2` waits for an opening time you enter, like `12:30`. Use this one when you know the time.
-   - `3` registers right now and keeps retrying every 2s until it gets them. Press Ctrl+C to stop.
+   - `1` registers now and keeps trying until it gets them: every 2s while a gym is open, every 5s while none are. Press Ctrl+C to stop.
+   - `2` waits for an opening time you enter, like `12:30`, then checks every 2s for 5 minutes. Use this one when you know the time.
+
+If VTOP gets slow or rate-limits it, the script waits longer between tries instead of crashing.
 
 You don't need VTOP open in your browser. Keep the terminal open and the Mac awake until it finishes.
 

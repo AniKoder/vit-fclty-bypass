@@ -15,15 +15,21 @@ PRIORITY_FACILITIES = [
     "Indoor A/C Gymnasium Men",
     "Trendset A/C Gymnasium - Men",
 ]
-POLL_INTERVAL = 5    # poll mode, seconds between checks
-HOT_INTERVAL = 2     # scheduled mode, seconds between checks around the opening time
-HOT_LEAD = 10        # start checking this many seconds before the target time
-RELOGIN_LEAD = 90    # log in fresh this many seconds before the target time
-WINDOW = 300         # keep checking this long after the target time
-MAX_FAILS = 20       # stop retrying a facility after this many rejected attempts
+BUSY_INTERVAL = 2    # seconds between tries while a priority gym is open but not yet registered
+IDLE_INTERVAL = 5    # seconds between checks while none of them are open
+HOT_LEAD = 10        # scheduled mode: start checking this many seconds before the opening time
+RELOGIN_LEAD = 90    # scheduled mode: log in fresh this many seconds before the opening time
+WINDOW = 300         # scheduled mode: keep checking this long after the opening time
+MAX_FAILS = 20       # stop retrying a gym after this many rejected attempts
+MAX_BACKOFF = 15     # longest wait after errors, unless VTOP asks for longer
 
 REG_RE = r'registerNow\(\s*(?:&quot;|")(\d+)(?:&quot;|")\s*,\s*(?:&quot;|")(\d+)(?:&quot;|")\s*\)'
 CSRF_RE = r'var\s+csrfValue\s*=\s*["\']([^"\']+)'
+
+class RateLimited(Exception):
+    def __init__(self, code, wait):
+        super().__init__(f"HTTP {code}")
+        self.code, self.wait = code, wait
 
 def find_weights():
     for name in ["velloreWeights.json", "chennaiWeights.json"]:
@@ -61,6 +67,7 @@ class Solver:
 
 def login(username, password, solver):
     for a in range(10):
+        if a: time.sleep(1)
         s = requests.Session()
         s.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
         try:
@@ -87,29 +94,36 @@ class Vtop:
         self.clock_offset = 0.0
 
     def connect(self):
-        s = login(self.username, self.password, self.solver)
-        if not s: return False
-        r = s.get(f"{BASE}/vtop/content", timeout=10)
-        self.csrf = re.search(CSRF_RE, r.text).group(1)
-        self.auth_id = re.search(r'id="authorizedIDX"[^>]*value="([^"]+)"', r.text).group(1)
-        self.s = s
-        if r.headers.get("Date"):
-            server = parsedate_to_datetime(r.headers["Date"])
-            self.clock_offset = (server - datetime.now(timezone.utc)).total_seconds()
-        return True
+        try:
+            s = login(self.username, self.password, self.solver)
+            if not s: return False
+            r = s.get(f"{BASE}/vtop/content", timeout=15)
+            self.csrf = re.search(CSRF_RE, r.text).group(1)
+            self.auth_id = re.search(r'id="authorizedIDX"[^>]*value="([^"]+)"', r.text).group(1)
+            self.s = s
+            if r.headers.get("Date"):
+                server = parsedate_to_datetime(r.headers["Date"])
+                self.clock_offset = (server - datetime.now(timezone.utc)).total_seconds()
+            return True
+        except Exception:
+            return False
 
     def server_now(self):
         return datetime.now(timezone.utc) + timedelta(seconds=self.clock_offset)
 
-    def _post(self, path, data, referer):
+    def _post(self, path, data, referer, timeout):
         headers = {"X-Requested-With": "XMLHttpRequest", "Referer": referer,
                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
-        return self.s.post(f"{BASE}{path}", data=data, headers=headers, timeout=10)
+        r = self.s.post(f"{BASE}{path}", data=data, headers=headers, timeout=timeout)
+        if r.status_code in (429, 503):
+            ra = r.headers.get("Retry-After", "")
+            raise RateLimited(r.status_code, int(ra) if ra.isdigit() else None)
+        return r
 
     def facility_page(self):
         for _ in range(2):
             data = f"verifyMenu=true&authorizedID={self.auth_id}&_csrf={self.csrf}&nocache={int(time.time()*1000)}"
-            r = self._post("/vtop/phyedu/facilityAvailable", data, f"{BASE}/vtop/content")
+            r = self._post("/vtop/phyedu/facilityAvailable", data, f"{BASE}/vtop/content", 15)
             if not looks_logged_out(r):
                 m = re.search(CSRF_RE, r.text)
                 if m: self.csrf = m.group(1)
@@ -122,7 +136,8 @@ class Vtop:
     def register(self, facility_id, misc_id):
         utc_now = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
         data = f"_csrf={self.csrf}&authorizedID={self.auth_id}&x={utc_now}&facilityId={facility_id}&miscId={misc_id}"
-        return self._post("/vtop/phyedu/PhyFacilityProcessRegistration", data, f"{BASE}/vtop/phyedu/facilityAvailable")
+        # Long timeout: during the opening rush a slow reply may still be a successful registration.
+        return self._post("/vtop/phyedu/PhyFacilityProcessRegistration", data, f"{BASE}/vtop/phyedu/facilityAvailable", 25)
 
 def strip_tags(s):
     return " ".join(re.sub(r'<[^>]+>', ' ', s).split())
@@ -184,6 +199,48 @@ def cycle(vt, known, fails):
 def all_done(known, fails):
     return all(p in known or fails.get(p, 0) >= MAX_FAILS for p in PRIORITY_FACILITIES)
 
+def run_cycles(vt, known, fails, idle_interval, until=None):
+    errors = 0
+    while not all_done(known, fails) and (until is None or vt.server_now() < until):
+        now = datetime.now().strftime("%H:%M:%S")
+        try:
+            wait = BUSY_INTERVAL if cycle(vt, known, fails) else idle_interval
+            if wait == idle_interval:
+                print(f"  [{now}] none of the priority gyms open yet   ", end="\r", flush=True)
+            errors = 0
+        except RateLimited as e:
+            errors += 1
+            wait = e.wait or min(MAX_BACKOFF, BUSY_INTERVAL * 2 ** errors)
+            print(f"\n  [{now}] VTOP answered {e} (busy or rate limiting); waiting {wait}s")
+        except Exception as e:
+            errors += 1
+            wait = min(MAX_BACKOFF, BUSY_INTERVAL * 2 ** errors)
+            print(f"\n  [{now}] error: {e}; retrying in {wait}s")
+        time.sleep(wait)
+
+def run_scheduled(vt, known, fails):
+    target_str = input("Enter time (HH:MM, 24h): ").strip()
+    try:
+        t = datetime.strptime(target_str, "%H:%M").time()
+    except ValueError:
+        print("Invalid time format. Use HH:MM"); sys.exit(1)
+    target = datetime.combine(datetime.now().date(), t).astimezone()
+    if target < vt.server_now(): target += timedelta(days=1)
+    print(f"\n[*] VTOP clock is {vt.clock_offset:+.1f}s from yours; times below use VTOP's clock.")
+
+    def wait_until(moment, label):
+        while (left := (moment - vt.server_now()).total_seconds()) > 0:
+            m, sec = divmod(int(left), 60)
+            print(f"  {label} in {m:02d}m {sec:02d}s   ", end="\r", flush=True)
+            time.sleep(min(1, left))
+
+    wait_until(target - timedelta(seconds=RELOGIN_LEAD), "Fresh login")
+    print("\n[*] Logging in fresh before opening...", end=" ", flush=True)
+    print("OK" if vt.connect() else "FAILED (will retry during checks)")
+    wait_until(target - timedelta(seconds=HOT_LEAD), "Start checking")
+    print(f"\n[*] Checking every {BUSY_INTERVAL}s until {WINDOW // 60} min after {target_str}...")
+    run_cycles(vt, known, fails, BUSY_INTERVAL, until=target + timedelta(seconds=WINDOW))
+
 def save_creds(u, pw):
     try:
         fd = os.open(CREDS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -209,77 +266,36 @@ def summary(known):
     for p in PRIORITY_FACILITIES:
         print(f"  {'REGISTERED' if p in known else '-'}  {p}")
 
-def run_loop(vt, known, fails, interval):
-    print(f"\n[*] Checking every {interval}s until done (Ctrl+C to stop)...")
-    while not all_done(known, fails):
-        now = datetime.now().strftime("%H:%M:%S")
-        try:
-            if not cycle(vt, known, fails):
-                print(f"  [{now}] none of the priority gyms open yet", end="\r", flush=True)
-        except Exception as e:
-            print(f"\n  [{now}] error: {e}; retrying")
-        time.sleep(interval)
-
-def run_scheduled(vt, known, fails):
-    target_str = input("Enter time (HH:MM, 24h): ").strip()
-    try:
-        t = datetime.strptime(target_str, "%H:%M").time()
-    except ValueError:
-        print("Invalid time format. Use HH:MM"); sys.exit(1)
-    target = datetime.combine(datetime.now().date(), t).astimezone()
-    if target < vt.server_now(): target += timedelta(days=1)
-    print(f"\n[*] VTOP clock is {vt.clock_offset:+.1f}s from yours; times below use VTOP's clock.")
-
-    def wait_until(moment, label):
-        while (left := (moment - vt.server_now()).total_seconds()) > 0:
-            m, sec = divmod(int(left), 60)
-            print(f"  {label} in {m:02d}m {sec:02d}s   ", end="\r", flush=True)
-            time.sleep(min(1, left))
-
-    wait_until(target - timedelta(seconds=RELOGIN_LEAD), "Fresh login")
-    print("\n[*] Logging in fresh before opening...", end=" ", flush=True)
-    print("OK" if vt.connect() else "FAILED (will retry during checks)")
-    wait_until(target - timedelta(seconds=HOT_LEAD), "Start checking")
-    print(f"\n[*] Checking every {HOT_INTERVAL}s until {WINDOW // 60} min after {target_str}...")
-    end = target + timedelta(seconds=WINDOW)
-    while vt.server_now() < end and not all_done(known, fails):
-        now = datetime.now().strftime("%H:%M:%S")
-        try:
-            if not cycle(vt, known, fails):
-                print(f"  [{now}] none of the priority gyms open yet", end="\r", flush=True)
-        except Exception as e:
-            print(f"\n  [{now}] error: {e}; retrying")
-        time.sleep(HOT_INTERVAL)
-
 if __name__ == "__main__":
-    u, pw = ask_creds()
-    wp = find_weights()
-    if not wp:
-        print("[-] No weights file found (velloreWeights.json or chennaiWeights.json)"); sys.exit(1)
-    campus = "Chennai" if "chennai" in os.path.basename(wp).lower() else "Vellore"
-
-    vt = Vtop(u, pw, Solver(wp))
-    print(f"[*] Logging in ({campus} weights)...", end=" ", flush=True)
-    if not vt.connect(): print("FAILED"); sys.exit(1)
-    print("OK")
-    save_creds(u, pw)
-
     known, fails = set(), {}
-    known.update(n for n, _ in extract_my_registrations(vt.facility_page()))
-    if known:
-        print(f"\nAlready registered ({len(known)}):")
-        for name in sorted(known): print(f"  - {name}")
-    if all_done(known, fails):
-        summary(known); sys.exit(0)
-
-    print(f"\n[1] Poll every {POLL_INTERVAL}s until all priority gyms are registered")
-    print(f"[2] Set opening time (24h, e.g. 10:00): fresh login {RELOGIN_LEAD}s before, checks every {HOT_INTERVAL}s")
-    print(f"[3] Register now, retrying every {HOT_INTERVAL}s until all priority gyms are registered")
-    choice = input("Select: ").strip()
     try:
-        if choice == "1": run_loop(vt, known, fails, POLL_INTERVAL)
-        elif choice == "2": run_scheduled(vt, known, fails)
-        else: run_loop(vt, known, fails, HOT_INTERVAL)
+        u, pw = ask_creds()
+        wp = find_weights()
+        if not wp:
+            print("[-] No weights file found (velloreWeights.json or chennaiWeights.json)"); sys.exit(1)
+        campus = "Chennai" if "chennai" in os.path.basename(wp).lower() else "Vellore"
+
+        vt = Vtop(u, pw, Solver(wp))
+        print(f"[*] Logging in ({campus} weights)...", end=" ", flush=True)
+        if not vt.connect(): print("FAILED (check username/password, or VTOP may be down)"); sys.exit(1)
+        print("OK")
+        save_creds(u, pw)
+
+        try:
+            known.update(n for n, _ in extract_my_registrations(vt.facility_page()))
+        except Exception as e:
+            print(f"[!] Couldn't read current registrations ({e}); continuing")
+        if known:
+            print(f"\nAlready registered ({len(known)}):")
+            for name in sorted(known): print(f"  - {name}")
+        if all_done(known, fails):
+            summary(known); sys.exit(0)
+
+        print(f"\n[1] Register now and keep trying until done (every {BUSY_INTERVAL}s while a gym is open, {IDLE_INTERVAL}s while none are)")
+        print(f"[2] Wait for an opening time (24h, e.g. 12:30), then check every {BUSY_INTERVAL}s for {WINDOW // 60} min")
+        choice = input("Select: ").strip()
+        if choice == "2": run_scheduled(vt, known, fails)
+        else: run_cycles(vt, known, fails, IDLE_INTERVAL)
     except KeyboardInterrupt:
         print("\nStopped.")
     summary(known)
