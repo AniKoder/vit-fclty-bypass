@@ -204,8 +204,10 @@ def run_cycles(vt, known, fails, idle_interval, until=None):
     while not all_done(known, fails) and (until is None or vt.server_now() < until):
         now = datetime.now().strftime("%H:%M:%S")
         try:
-            wait = BUSY_INTERVAL if cycle(vt, known, fails) else idle_interval
-            if wait == idle_interval:
+            if cycle(vt, known, fails):
+                wait = BUSY_INTERVAL
+            else:
+                wait = idle_interval
                 print(f"  [{now}] none of the priority gyms open yet   ", end="\r", flush=True)
             errors = 0
         except RateLimited as e:
@@ -223,7 +225,7 @@ def run_scheduled(vt, known, fails):
     try:
         t = datetime.strptime(target_str, "%H:%M").time()
     except ValueError:
-        print("Invalid time format. Use HH:MM"); sys.exit(1)
+        print("Invalid time format. Use HH:MM"); return
     target = datetime.combine(datetime.now().date(), t).astimezone()
     if target < vt.server_now(): target += timedelta(days=1)
     print(f"\n[*] VTOP clock is {vt.clock_offset:+.1f}s from yours; times below use VTOP's clock.")
@@ -240,6 +242,24 @@ def run_scheduled(vt, known, fails):
     wait_until(target - timedelta(seconds=HOT_LEAD), "Start checking")
     print(f"\n[*] Checking every {BUSY_INTERVAL}s until {WINDOW // 60} min after {target_str}...")
     run_cycles(vt, known, fails, BUSY_INTERVAL, until=target + timedelta(seconds=WINDOW))
+    if not all_done(known, fails):
+        print(f"\n[*] The {WINDOW // 60}-minute window after {target_str} is over.")
+
+def register_once(vt, known, fails):
+    print("\n[*] One pass: registering whichever priority gyms are open right now...")
+    try:
+        if not cycle(vt, known, fails):
+            print("    None of the priority gyms you still need are open right now.")
+    except RateLimited as e:
+        print(f"    VTOP answered {e} (busy or rate limiting); try again in a bit.")
+    except Exception as e:
+        print(f"    error: {e}")
+
+def refresh_known(vt, known):
+    try:
+        known.update(n for n, _ in extract_my_registrations(vt.facility_page()))
+    except Exception as e:
+        print(f"[!] Couldn't read current registrations ({e})")
 
 def save_creds(u, pw):
     try:
@@ -266,6 +286,37 @@ def summary(known):
     for p in PRIORITY_FACILITIES:
         print(f"  {'REGISTERED' if p in known else '-'}  {p}")
 
+MODES = {"1": "keep trying", "2": "scheduled", "3": "register once"}
+
+def menu(vt, known, fails):
+    """Show the menu again after every mode. Ctrl+C inside a mode comes back here; q (or Ctrl+C here) quits."""
+    while True:
+        summary(known)
+        print(f"\n[1] Keep trying until done (every {BUSY_INTERVAL}s while a gym is open, {IDLE_INTERVAL}s while none are)")
+        print(f"[2] Wait for an opening time (24h, e.g. 12:30), then check every {BUSY_INTERVAL}s for {WINDOW // 60} min")
+        print("[3] Register once now: take whatever priority gym is open, then come back here")
+        print("[r] Refresh my registrations    [q] Quit")
+        try:
+            choice = input("Select: ").strip().lower()
+        except EOFError:
+            choice = "q"
+        if choice in ("q", "quit", "exit"): return
+        if choice == "r":
+            refresh_known(vt, known); continue
+        if choice not in MODES:
+            print("Pick 1, 2, 3, r or q."); continue
+        if all_done(known, {}):
+            print("\nAll priority gyms are already registered; nothing to do."); continue
+
+        fails.clear()   # each run starts fresh, so a gym given up on last time gets tried again
+        try:
+            if choice == "1": run_cycles(vt, known, fails, IDLE_INTERVAL)
+            elif choice == "2": run_scheduled(vt, known, fails)
+            else: register_once(vt, known, fails)
+        except KeyboardInterrupt:
+            print("\n[*] Stopped; back to the menu.")
+        refresh_known(vt, known)
+
 if __name__ == "__main__":
     known, fails = set(), {}
     try:
@@ -281,21 +332,8 @@ if __name__ == "__main__":
         print("OK")
         save_creds(u, pw)
 
-        try:
-            known.update(n for n, _ in extract_my_registrations(vt.facility_page()))
-        except Exception as e:
-            print(f"[!] Couldn't read current registrations ({e}); continuing")
-        if known:
-            print(f"\nAlready registered ({len(known)}):")
-            for name in sorted(known): print(f"  - {name}")
-        if all_done(known, fails):
-            summary(known); sys.exit(0)
-
-        print(f"\n[1] Register now and keep trying until done (every {BUSY_INTERVAL}s while a gym is open, {IDLE_INTERVAL}s while none are)")
-        print(f"[2] Wait for an opening time (24h, e.g. 12:30), then check every {BUSY_INTERVAL}s for {WINDOW // 60} min")
-        choice = input("Select: ").strip()
-        if choice == "2": run_scheduled(vt, known, fails)
-        else: run_cycles(vt, known, fails, IDLE_INTERVAL)
+        refresh_known(vt, known)
+        menu(vt, known, fails)
     except KeyboardInterrupt:
-        print("\nStopped.")
-    summary(known)
+        print()
+    print("Bye.")
