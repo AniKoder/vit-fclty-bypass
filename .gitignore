@@ -1,0 +1,6 @@
+__pycache__/
+_metadata/
+.vtop_creds.json
+.venv/
+.DS_Store
+*.pyc
